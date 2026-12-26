@@ -145,8 +145,10 @@ pub(crate) enum Lead {
 	/// The same source as the rest of the frame.
 	#[default]
 	Same,
-	/// Call audio, or streams mixed with it, which a rekey never discards.
+	/// Call audio only.
 	Call,
+	/// Audio mixed with a stream, which a rekey never discards.
+	Mixed,
 	/// One stream on its own, discarded once this tag is no longer current.
 	Stream(Presentation),
 }

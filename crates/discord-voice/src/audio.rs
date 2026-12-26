@@ -1504,7 +1504,7 @@ impl Playback {
 				// The first millisecond may come from the previous frame's source; see `Lead`.
 				let lead_stale = match &frame.lead {
 					crate::presentation::Lead::Same => stale,
-					crate::presentation::Lead::Call => false,
+					crate::presentation::Lead::Call | crate::presentation::Lead::Mixed => false,
 					crate::presentation::Lead::Stream(tag) => !tag.is_current(),
 				};
 				if stale && lead_stale {

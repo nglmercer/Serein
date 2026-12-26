@@ -81,8 +81,10 @@ impl Endpoint {
 			&& self.generation == Some(Self::epoch(gate))
 			&& frame.presentation.is_none()
 			&& !frame.mixed
-			&& matches!(frame.lead, crate::presentation::Lead::Same)
-		{
+			&& matches!(
+				frame.lead,
+				crate::presentation::Lead::Same | crate::presentation::Lead::Call
+			) {
 			self.processor.incoming(&frame.samples);
 		}
 	}
@@ -91,6 +93,7 @@ impl Endpoint {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::{PlaybackFrame, limiter::Output, presentation::Clock};
 	use std::sync::{Arc, atomic::AtomicUsize};
 
 	struct Probe(Arc<AtomicUsize>, usize);
@@ -135,13 +138,42 @@ mod tests {
 		assert_eq!(frame[0], 1.);
 		gate.muted.store(true, Ordering::Release);
 		assert!(!endpoint.outgoing(&mut frame, &gate));
-		let mut heard = crate::PlaybackFrame::from(frame);
-		endpoint.incoming(&heard, &gate);
-		heard.mixed = true;
-		endpoint.incoming(&heard, &gate);
-		heard.mixed = false;
+	}
+
+	#[test]
+	fn incoming_only_observes_call_audio_from_the_playback_limiter() {
+		let count = Arc::new(AtomicUsize::new(0));
+		let mut endpoint = Endpoint::new(Box::new(Probe(count.clone(), 0)));
+		let gate = Gate::default();
+		gate.ready.store(true, Ordering::Release);
+		assert!(gate.acknowledge(1));
+		endpoint.refresh(&gate, false);
+
+		let clock = Arc::new(Clock::default());
+		let call = [0.25; 960];
+		let stream = || PlaybackFrame {
+			presentation: Some(clock.stamp(Instant::now())),
+			..PlaybackFrame::from([0.5; 960])
+		};
+		let mut limiter = Output::default();
+		let mut play = |frame| {
+			let output = limiter.process(frame, 100).unwrap();
+			endpoint.incoming(&output, &gate);
+			count.load(Ordering::Relaxed)
+		};
+
+		assert_eq!(play(Some(call.into())), 1);
+		assert_eq!(play(Some(call.into())), 2);
+		assert_eq!(play(PlaybackFrame::mix(Some(call), [stream()])), 2);
+		assert_eq!(play(Some(call.into())), 2); // Still has one mixed millisecond.
+		assert_eq!(play(Some(call.into())), 3);
+		assert_eq!(play(Some(stream())), 3);
+		assert_eq!(play(None), 3); // The limiter's stream-only tail.
+		assert_eq!(play(Some(stream())), 3);
+		assert_eq!(play(Some(call.into())), 3); // Still has one stream millisecond.
+		assert_eq!(play(Some(call.into())), 4);
+		assert_eq!(play(None), 5); // The limiter's call-only tail.
 		gate.deafened.store(true, Ordering::Release);
-		endpoint.incoming(&heard, &gate);
-		assert_eq!(count.load(Ordering::Relaxed), 1);
+		assert_eq!(play(Some(call.into())), 5);
 	}
 }
