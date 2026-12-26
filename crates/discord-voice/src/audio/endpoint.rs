@@ -115,11 +115,15 @@ mod tests {
 	fn source_is_paced_and_gates_discard_history() {
 		let count = Arc::new(AtomicUsize::new(0));
 		let mut endpoint = Endpoint::new(Box::new(Probe(count.clone(), 0)));
-		let gate = Gate::default();
+		let gate = Gate {
+			input: Input::Generated,
+			..Gate::default()
+		};
 		let now = Instant::now();
 		assert!(endpoint.generated(now, &gate).is_none());
 		gate.ready.store(true, Ordering::Release);
 		assert!(gate.acknowledge(1));
+		assert!(!gate.can_open_input(1));
 		endpoint.refresh(&gate, false);
 		let mut frame = endpoint.generated(now, &gate).unwrap();
 		assert!(endpoint.outgoing(&mut frame, &gate));
