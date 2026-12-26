@@ -3,6 +3,9 @@
 use crate::Frame;
 use crate::diagnostics::{CaptureError, CaptureEvent, Metrics, Scope, Stage};
 mod echo;
+mod endpoint;
+use endpoint::Endpoint;
+pub use endpoint::{Input, VoiceEndpoint};
 use model::voice_settings::{NoiseSuppression, Processing, VoiceProcessing};
 #[cfg(target_os = "macos")]
 mod permission_macos;
@@ -72,6 +75,7 @@ pub struct Gate {
 	/// Bumped when the speaker gate changes; only playback drops queued audio.
 	playback_generation: AtomicU64,
 	input_enabled: AtomicBool,
+	input: Input,
 	#[cfg(target_os = "linux")]
 	microphone_paused: AtomicBool,
 	input_gain: AtomicU16,
@@ -104,6 +108,7 @@ impl Default for Gate {
 			capture_generation: AtomicU64::new(0),
 			playback_generation: AtomicU64::new(0),
 			input_enabled: AtomicBool::new(true),
+			input: Input::Microphone,
 			#[cfg(target_os = "linux")]
 			microphone_paused: AtomicBool::new(false),
 			input_gain: AtomicU16::new(100),
@@ -189,7 +194,35 @@ impl Audio {
 		playback: mpsc::Receiver<crate::PlaybackFrame>,
 		emit: impl Fn(Result<(), &'static str>) + Send + 'static,
 	) -> Result<Self, &'static str> {
-		Self::start_inner(settings, capture, playback, emit, false)
+		Self::start_inner(
+			settings,
+			capture,
+			playback,
+			emit,
+			false,
+			Input::Microphone,
+			None,
+		)
+	}
+	/// Attach one explicitly approved native endpoint to this call only.
+	/// This is not a dynamic plugin loader and never grants PCM to Wasm.
+	pub fn start_with_endpoint(
+		settings: Devices,
+		capture: mpsc::SyncSender<Frame>,
+		playback: mpsc::Receiver<crate::PlaybackFrame>,
+		emit: impl Fn(Result<(), &'static str>) + Send + 'static,
+		input: Input,
+		endpoint: Box<dyn VoiceEndpoint>,
+	) -> Result<Self, &'static str> {
+		Self::start_inner(
+			settings,
+			capture,
+			playback,
+			emit,
+			false,
+			input,
+			Some(Endpoint::new(endpoint)),
+		)
 	}
 	/// Local loopback only: never creates a transport or retains a recording.
 	pub fn preview(
@@ -198,7 +231,15 @@ impl Audio {
 	) -> Result<Self, &'static str> {
 		let (capture, _) = mpsc::sync_channel(1);
 		let (_, playback) = mpsc::sync_channel(1);
-		Self::start_inner(settings, capture, playback, emit, true)
+		Self::start_inner(
+			settings,
+			capture,
+			playback,
+			emit,
+			true,
+			Input::Microphone,
+			None,
+		)
 	}
 	pub fn preview_level_db(&self) -> f32 {
 		if !self.gate.capture() {
@@ -212,8 +253,13 @@ impl Audio {
 		playback: mpsc::Receiver<crate::PlaybackFrame>,
 		emit: impl Fn(Result<(), &'static str>) + Send + 'static,
 		preview: bool,
+		input: Input,
+		mut endpoint: Option<Endpoint>,
 	) -> Result<Self, &'static str> {
-		let gate = Arc::new(Gate::default());
+		let gate = Arc::new(Gate {
+			input,
+			..Gate::default()
+		});
 		let worker_gate = gate.clone();
 		let (settings, mut selected) = tokio::sync::watch::channel(settings);
 		let (processing, mut selected_processing) =
@@ -422,6 +468,7 @@ impl Audio {
 						emit(Ok(())); // Wake the UI for the recoverable microphone warning.
 					}
 					if active._input.is_none()
+						&& worker_gate.input == Input::Microphone
 						&& worker_gate.wants_input()
 						&& worker_gate.ready.load(Ordering::Acquire)
 						&& Instant::now() >= next_input_retry
@@ -453,6 +500,9 @@ impl Audio {
 					let reset = worker_gate.echo_reset.swap(false, Ordering::AcqRel);
 					let mut drops = 0;
 					let mut noise_frames = 0;
+					if let Some(endpoint) = &mut endpoint {
+						endpoint.refresh(&worker_gate, reset);
+					}
 					if reset {
 						echo.reset();
 						preview_gain.reset();
@@ -499,9 +549,13 @@ impl Audio {
 						}
 					}
 					for _ in 0..8 {
-						let Ok(mut frame) = active.input.pop() else {
-							break;
+						let frame = match input {
+							Input::Microphone => active.input.pop().ok(),
+							Input::Generated => endpoint
+								.as_mut()
+								.and_then(|e| e.generated(Instant::now(), &worker_gate)),
 						};
+						let Some(mut frame) = frame else { break };
 						if worker_gate.capture() {
 							let start = metrics.start();
 							let result = echo.capture(&mut frame, start.is_some());
@@ -513,6 +567,12 @@ impl Audio {
 									emit(Err(error));
 									break 'audio;
 								}
+							}
+							if endpoint
+								.as_mut()
+								.is_some_and(|e| !e.outgoing(&mut frame, &worker_gate))
+							{
+								continue;
 							}
 							let gain =
 								f32::from(worker_gate.input_gain.load(Ordering::Relaxed)) / 100.0;
@@ -548,6 +608,9 @@ impl Audio {
 							break;
 						};
 						if worker_gate.playback() {
+							if let Some(endpoint) = &mut endpoint {
+								endpoint.incoming(&frame, &worker_gate);
+							}
 							drops += u64::from(active.output.push(frame).is_err());
 						}
 					}
@@ -930,23 +993,24 @@ impl Streams {
 			return Err("Call changed before audio devices could open");
 		}
 		let host = cpal::default_host();
-		let (input_stream, input_read, input_id) = if gate.wants_input() {
-			match open_microphone(
-				&gate,
-				revision,
-				rebuild_devices,
-				|| choose(&host, settings.input.as_deref(), true),
-				|input| open_input_stream(&host, &input, &gate, revision),
-			) {
-				Ok((stream, read, id)) => {
-					*microphone_opened = true;
-					(Some(stream), read, id)
+		let (input_stream, input_read, input_id) =
+			if gate.input == Input::Microphone && gate.wants_input() {
+				match open_microphone(
+					&gate,
+					revision,
+					rebuild_devices,
+					|| choose(&host, settings.input.as_deref(), true),
+					|input| open_input_stream(&host, &input, &gate, revision),
+				) {
+					Ok((stream, read, id)) => {
+						*microphone_opened = true;
+						(Some(stream), read, id)
+					}
+					Err(_) => (None, rtrb::RingBuffer::new(8).1, None),
 				}
-				Err(_) => (None, rtrb::RingBuffer::new(8).1, None),
-			}
-		} else {
-			(None, rtrb::RingBuffer::new(8).1, None)
-		};
+			} else {
+				(None, rtrb::RingBuffer::new(8).1, None)
+			};
 		// Starting a Bluetooth microphone can switch the paired speaker to its call format.
 		let output = choose(&host, settings.output.as_deref(), false)?;
 		let output_id = output.id().ok().map(|id| id.to_string());

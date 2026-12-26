@@ -1396,3 +1396,28 @@ request; a target joining during a start, being removed, reaching the requested
 service state, or losing its current call scope cancels obsolete work. The UI
 continues to show service-confirmed state instead of reporting successful state
 changes as failures.
+
+## Native call audio endpoints
+
+A desktop build can opt into one trusted Rust endpoint per call via
+`discord_voice::audio::Audio::start_with_endpoint(devices, capture, playback, emit, input, endpoint)`.
+Use only after explicit user approval for the intended directions. The standard
+desktop call path and microphone preview attach nothing. This API adds no Wasm
+capability, IPC listener, network service or system-wide audio device.
+
+Implement `VoiceEndpoint` on a worker-owned processor. Each `Frame` holds
+960 normalized mono f32 samples at 48 kHz (20 ms).
+
+- With `Input::Microphone`, `outgoing` receives processed microphone samples
+  before gain and sensitivity. Disable built-in suppression if replacing it.
+- With `Input::Generated`, fill the silent frame from a bounded local source.
+  The worker skips microphone setup and recovery, keeps the normal speaker
+  path and supplies at most one block per tick without replaying missed ticks.
+  Returning false discards the block. Voice permission, readiness, mute and
+  push-to-talk gates still apply.
+- `incoming` observes call-only playout before the device queue. Deafening
+  blocks it. Watched streams and combined voice/stream frames are omitted,
+  so this is not a sample-accurate recording of the speaker output.
+- `reset` must discard queued samples and processor history on discontinuities,
+  including mute/unmute between ticks. Drop all resources with the call.
+  Never block, perform I/O or accumulate an unbounded queue on this worker.
