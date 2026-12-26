@@ -159,7 +159,8 @@ impl Output {
 			.apply(&mut frame.samples, f32::from(volume.min(200)) / 100.0);
 		self.limiter.apply(&mut frame.samples);
 		self.delayed = match &frame.presentation {
-			Some(tag) if !frame.mixed => Lead::Stream(tag.clone()),
+			_ if frame.mixed => Lead::Mixed,
+			Some(tag) => Lead::Stream(tag.clone()),
 			_ => Lead::Call,
 		};
 		frame.lead = lead;
@@ -235,7 +236,7 @@ mod tests {
 		let call = || Some(PlaybackFrame::from([0.25; 960]));
 		let owner = |frame: &PlaybackFrame| match &frame.lead {
 			Lead::Stream(tag) => Some(tag.is_current()),
-			Lead::Call => None,
+			Lead::Call | Lead::Mixed => None,
 			Lead::Same => panic!("transport frames name their first millisecond"),
 		};
 		let mut output = Output::default();

@@ -3,6 +3,9 @@
 use crate::Frame;
 use crate::diagnostics::{CaptureError, CaptureEvent, Metrics, Scope, Stage};
 mod echo;
+mod endpoint;
+use endpoint::Endpoint;
+pub use endpoint::{Input, VoiceEndpoint};
 use model::voice_settings::{NoiseSuppression, Processing, VoiceProcessing};
 #[cfg(target_os = "macos")]
 mod permission_macos;
@@ -77,6 +80,7 @@ pub struct Gate {
 	/// Bumped when the speaker gate changes; only playback drops queued audio.
 	playback_generation: AtomicU64,
 	input_enabled: AtomicBool,
+	input: Input,
 	#[cfg(target_os = "linux")]
 	microphone_paused: AtomicBool,
 	#[cfg(target_os = "linux")]
@@ -112,6 +116,7 @@ impl Default for Gate {
 			capture_generation: AtomicU64::new(0),
 			playback_generation: AtomicU64::new(0),
 			input_enabled: AtomicBool::new(true),
+			input: Input::Microphone,
 			#[cfg(target_os = "linux")]
 			microphone_paused: AtomicBool::new(false),
 			#[cfg(target_os = "linux")]
@@ -148,7 +153,8 @@ impl Gate {
 		self.is_ready()
 	}
 	fn can_open_input(&self, revision: u64) -> bool {
-		self.wants_input()
+		self.input == Input::Microphone
+			&& self.wants_input()
 			&& self.ready.load(Ordering::Acquire)
 			&& !self.stopped.load(Ordering::Acquire)
 			&& self.revision.load(Ordering::Acquire) == revision
@@ -230,7 +236,35 @@ impl Audio {
 		playback: mpsc::Receiver<crate::PlaybackFrame>,
 		emit: impl Fn(Result<(), &'static str>) + Send + 'static,
 	) -> Result<Self, &'static str> {
-		Self::start_inner(settings, capture, playback, emit, false)
+		Self::start_inner(
+			settings,
+			capture,
+			playback,
+			emit,
+			false,
+			Input::Microphone,
+			None,
+		)
+	}
+	/// Attach one explicitly approved native endpoint to this call only.
+	/// This is not a dynamic plugin loader and never grants PCM to Wasm.
+	pub fn start_with_endpoint(
+		settings: Devices,
+		capture: mpsc::SyncSender<Frame>,
+		playback: mpsc::Receiver<crate::PlaybackFrame>,
+		emit: impl Fn(Result<(), &'static str>) + Send + 'static,
+		input: Input,
+		endpoint: Box<dyn VoiceEndpoint>,
+	) -> Result<Self, &'static str> {
+		Self::start_inner(
+			settings,
+			capture,
+			playback,
+			emit,
+			false,
+			input,
+			Some(Endpoint::new(endpoint)),
+		)
 	}
 	/// Local loopback only: never creates a transport or retains a recording.
 	pub fn preview(
@@ -239,7 +273,15 @@ impl Audio {
 	) -> Result<Self, &'static str> {
 		let (capture, _) = mpsc::sync_channel(1);
 		let (_, playback) = mpsc::sync_channel(1);
-		Self::start_inner(settings, capture, playback, emit, true)
+		Self::start_inner(
+			settings,
+			capture,
+			playback,
+			emit,
+			true,
+			Input::Microphone,
+			None,
+		)
 	}
 	pub fn preview_level_db(&self) -> f32 {
 		if !self.gate.capture() {
@@ -253,8 +295,13 @@ impl Audio {
 		playback: mpsc::Receiver<crate::PlaybackFrame>,
 		emit: impl Fn(Result<(), &'static str>) + Send + 'static,
 		preview: bool,
+		input: Input,
+		mut endpoint: Option<Endpoint>,
 	) -> Result<Self, &'static str> {
-		let gate = Arc::new(Gate::default());
+		let gate = Arc::new(Gate {
+			input,
+			..Gate::default()
+		});
 		let worker_gate = gate.clone();
 		let (settings, mut selected) = tokio::sync::watch::channel(settings);
 		let (processing, mut selected_processing) =
@@ -540,6 +587,9 @@ impl Audio {
 					let reset = worker_gate.echo_reset.swap(false, Ordering::AcqRel);
 					let mut drops = 0;
 					let mut noise_frames = 0;
+					if let Some(endpoint) = &mut endpoint {
+						endpoint.refresh(&worker_gate, reset);
+					}
 					if reset {
 						echo.reset();
 						preview_gain.reset();
@@ -586,9 +636,13 @@ impl Audio {
 						}
 					}
 					for _ in 0..8 {
-						let Ok(mut frame) = active.input.pop() else {
-							break;
+						let frame = match input {
+							Input::Microphone => active.input.pop().ok(),
+							Input::Generated => endpoint
+								.as_mut()
+								.and_then(|e| e.generated(Instant::now(), &worker_gate)),
 						};
+						let Some(mut frame) = frame else { break };
 						if worker_gate.capture() {
 							let start = metrics.start();
 							let result = echo.capture(&mut frame, start.is_some());
@@ -600,6 +654,12 @@ impl Audio {
 									emit(Err(error));
 									break 'audio;
 								}
+							}
+							if endpoint
+								.as_mut()
+								.is_some_and(|e| !e.outgoing(&mut frame, &worker_gate))
+							{
+								continue;
 							}
 							let gain =
 								f32::from(worker_gate.input_gain.load(Ordering::Relaxed)) / 100.0;
@@ -635,6 +695,9 @@ impl Audio {
 							break;
 						};
 						if worker_gate.playback() {
+							if let Some(endpoint) = &mut endpoint {
+								endpoint.incoming(&frame, &worker_gate);
+							}
 							drops += u64::from(active.output.push(frame).is_err());
 						}
 					}
@@ -1885,7 +1948,7 @@ impl Playback {
 				// The first millisecond may come from the previous frame's source; see `Lead`.
 				let lead_stale = match &frame.lead {
 					crate::presentation::Lead::Same => stale,
-					crate::presentation::Lead::Call => false,
+					crate::presentation::Lead::Call | crate::presentation::Lead::Mixed => false,
 					crate::presentation::Lead::Stream(tag) => !tag.is_current(),
 				};
 				if stale && lead_stale {
