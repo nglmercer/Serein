@@ -64,6 +64,8 @@ pub struct Gate {
 	stopped: AtomicBool,
 	failed_revision: AtomicU64,
 	input_failed_revision: AtomicU64,
+	/// Revision of the started microphone installed on the audio worker, or zero.
+	input_open_revision: AtomicU64,
 	/// A failed microphone is being retried; the warning stays up until the retry succeeds.
 	input_retrying: AtomicBool,
 	/// A live call has no usable device; it keeps retrying instead of ending.
@@ -104,6 +106,7 @@ impl Default for Gate {
 			stopped: AtomicBool::new(false),
 			failed_revision: AtomicU64::new(0),
 			input_failed_revision: AtomicU64::new(0),
+			input_open_revision: AtomicU64::new(0),
 			input_retrying: AtomicBool::new(false),
 			devices_missing: AtomicBool::new(false),
 			opened: AtomicBool::new(false),
@@ -374,6 +377,7 @@ impl Audio {
 							active.close_microphone(&worker_gate);
 							next_input_retry = Instant::now();
 							metrics.capture_event(CaptureEvent::DefaultChanged);
+							emit(Ok(())); // The microphone is pending while its old stream closes.
 						}
 					}
 					#[cfg(target_os = "linux")]
@@ -384,6 +388,7 @@ impl Audio {
 							&& active._input.is_some()
 						{
 							active.close_microphone(&worker_gate);
+							emit(Ok(()));
 						}
 						next_input_retry = Instant::now();
 						rebuild_devices_for_input = false;
@@ -457,7 +462,12 @@ impl Audio {
 									}
 									continue;
 								}
+								let input_open = value._input.is_some();
 								streams = Some((revision, value));
+								worker_gate.input_open_revision.store(
+									if input_open { revision } else { 0 },
+									Ordering::Release,
+								);
 								metrics.capture_event(CaptureEvent::Opened);
 								worker_gate.echo_reset.store(true, Ordering::Release);
 								worker_gate.devices_missing.store(false, Ordering::Release);
@@ -803,6 +813,14 @@ impl Audio {
 	/// True only after streams for the current device/security revision have opened.
 	pub fn is_ready(&self) -> bool {
 		self.gate.is_ready() && self.gate.processing_ready.load(Ordering::Acquire)
+	}
+	/// A microphone is started for the current configuration and available for transmission.
+	pub fn microphone_ready(&self) -> bool {
+		self.is_ready()
+			&& self.gate.wants_input()
+			&& self.gate.input_open_revision.load(Ordering::Acquire)
+				== self.gate.revision.load(Ordering::Acquire)
+			&& !self.microphone_unavailable()
 	}
 	/// Automatic noise suppression found DeepFilterNet too costly and runs RNNoise instead.
 	pub fn suppression_fell_back(&self) -> bool {
@@ -1466,6 +1484,7 @@ impl Streams {
 		})
 	}
 	fn close_microphone(&mut self, gate: &Gate) {
+		gate.input_open_revision.store(0, Ordering::Release);
 		self._input = None;
 		#[cfg(target_os = "linux")]
 		if self.input_host.is_some() {
@@ -1503,6 +1522,8 @@ impl Streams {
 			self.input_callbacks = gate.input_callbacks.load(Ordering::Acquire);
 			self.input_opened = Instant::now();
 			gate.echo_reset.store(true, Ordering::Release);
+			gate.input_open_revision
+				.store(attempt.revision, Ordering::Release);
 			!microphone_failed(gate, attempt.revision)
 		}))
 	}
@@ -2133,6 +2154,32 @@ mod tests {
 			thread: std::thread::current(),
 			done: None,
 		}
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn microphone_readiness_distinguishes_mute_pending_and_failure() {
+		let audio = audio_without_devices();
+		let gate = &audio.gate;
+		audio.set_ready(true);
+		let revision = gate.revision.load(Ordering::Acquire);
+		assert!(gate.acknowledge(revision));
+		gate.input_open_revision.store(revision, Ordering::Release);
+		assert!(audio.microphone_ready());
+
+		audio.set_microphone_paused(true);
+		assert!(!audio.microphone_ready() && !audio.microphone_unavailable());
+		gate.input_open_revision.store(0, Ordering::Release);
+		audio.set_microphone_paused(false);
+		assert!(audio.is_ready() && gate.playback());
+		assert!(!audio.microphone_ready() && !audio.microphone_unavailable());
+
+		gate.input_open_revision.store(revision, Ordering::Release);
+		assert!(audio.microphone_ready());
+		gate.input_failed_revision
+			.store(revision, Ordering::Release);
+		assert!(!audio.microphone_ready() && audio.microphone_unavailable());
+		assert!(audio.is_ready() && gate.playback());
 	}
 
 	#[test]
